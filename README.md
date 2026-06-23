@@ -1,100 +1,122 @@
-# Prometheus Amazon ECS discovery
+# Prometheus Amazon ECS Discovery
 
-Prometheus has native Amazon EC2 discovery capabilities, but it does
-not have the capacity to discover ECS instances that can be scraped
-by Prometheus.  This program is a Prometheus File Service Discovery
-(`file_sd_config`) integration that bridges said gap.
+Prometheus has native Amazon EC2 discovery capabilities, but it does not support discovering ECS tasks for scraping. This program is a Prometheus **File Service Discovery** (`file_sd_config`) integration that bridges that gap.
 
-## Help
+## Features
 
-Run `prometheus-ecs-discovery --help` to get information.
+- Discovers all running ECS tasks across one or more AWS regions
+- Supports both EC2 and Fargate launch types
+- Writes a separate discovery file per region: `ecs_file_sd-{region}.yml`
+- Multi-region scraping via the `AWS_REGIONS` environment variable
 
-The command line parameters that can be used are:
+## Supported Regions
 
-* -config.cluster (string): the name of a cluster to scrape (defaults to scraping all clusters)
-* -config.scrape-interval (duration): interval at which to scrape
-  the AWS API for ECS service discovery information (default 1m0s)
-* -config.scrape-times (int): how many times to scrape before
-  exiting (0 = infinite)
-* -config.write-to (string): path of file to write ECS service
-  discovery information to (default "ecs_file_sd.yml")
-* -config.role-arn (string): ARN of the role to assume when scraping
-  the AWS API (optional)
-* -config.server-name-label (string): Docker label to define the server name
-  (default "PROMETHEUS_EXPORTER_SERVER_NAME")
-* -config.job-name-label (string): Docker label to define the job name
-  (default "PROMETHEUS_EXPORTER_JOB_NAME")
-* -config.path-label (string): Docker label to define the scrape path of the
-  application (default "PROMETHEUS_EXPORTER_PATH")
-* -config.filter-label (string): docker label (and optional value) to filter on "NAME_OF_LABEL[=VALUE]".
-* -config.port-label (string): Docker label to define the scrape port of the application
-  (if missing an application won't be scraped) (default "PROMETHEUS_EXPORTER_PORT")
-
-## Usage
-
-First, build this program using the usual `go get` mechanism.
-
-Then, run it as follows:
-
-* Ensure the program can write to a directory readable by
-  your Prometheus master instance(s).
-* Export the usual `AWS_REGION`, `AWS_ACCESS_KEY_ID` and
-  `AWS_SECRET_ACCESS_KEY` into the environment of the program,
-  making sure that the keys have access to the EC2 / ECS APIs
-  (IAM policies should include `ECS:ListClusters`,
-  `ECS:ListTasks`, `ECS:DescribeTask`, `EC2:DescribeInstances`,
-  `ECS:DescribeContainerInstances`, `ECS:DescribeTasks`,
-  `ECS:DescribeTaskDefinition`, `ECS:DescribeClusters`). If the program needs to assume
-  a different role to obtain access, this role's ARN may be
-  passed in via the `--config.role-arn` option. This option also
-  allows for cross-account access, depending on which account
-  the role is defined in.
-* Start the program, using the command line option
-  `-config.write-to` to point the program to the specific
-  folder that your Prometheus master can read from.
-* Add a `file_sd_config` to your Prometheus master:
+The service scrapes all regions listed in the `AWS_REGIONS` environment variable (comma-separated). If `AWS_REGIONS` is not set, it falls back to the region resolved by the AWS SDK (`AWS_REGION`, config file, or instance metadata).
 
 ```
-scrape_configs:
-- job_name: ecs
-  file_sd_configs:
-    - files:
-      - /path/to/ecs_file_sd.yml
-      refresh_interval: 10m
-  # Drop unwanted labels using the labeldrop action
-  metric_relabel_configs:
-    - regex: task_arn
-      action: labeldrop
+AWS_REGIONS=us-east-1,eu-west-1,ap-southeast-1
 ```
 
-To scrape the containers add following docker labels to them:
+## Docker Labels
 
-* `PROMETHEUS_EXPORTER_PORT` specify the container port where prometheus scrapes (mandatory)
-* `PROMETHEUS_EXPORTER_SERVER_NAME` specify the hostname here, per default ip is used (optional)
-* `PROMETHEUS_EXPORTER_JOB_NAME` specify job name here (optional)
-* `PROMETHEUS_EXPORTER_PATH` specify alternative scrape path here (optional)
-* `PROMETHEUS_EXPORTER_SCHEME` specify an alternative scheme here, default is http (optional)
+Add the following labels to your ECS container definitions to control how Prometheus discovers and scrapes them:
 
-By docker labels one means `dockerLabels` map in ECS task definition JSONs like that:
+| Label | Required | Default | Description |
+|---|---|---|---|
+| `PROMETHEUS_EXPORTER_PORT` | Yes | — | Container port to scrape. Without this label the container is skipped. |
+| `PROMETHEUS_EXPORTER_PATH` | No | `/metrics` | HTTP path for the metrics endpoint. |
+| `PROMETHEUS_EXPORTER_JOB_NAME` | No | — | Prometheus job name assigned to this target. |
+| `PROMETHEUS_EXPORTER_SERVER_NAME` | No | Container IP | Hostname to use instead of the container IP address. |
+| `PROMETHEUS_EXPORTER_SCHEME` | No | `http` | Scheme (`http` or `https`). |
+| `PROMETHEUS_DYNAMIC_EXPORT` | No | — | Set to `1` to enable dynamic host-port detection (requires `-config.dynamic-port-detection`). |
+
+### Example task definition
+
 ```json
 {
-  ...
   "containerDefinitions": [
     {
-      ...
+      "name": "my-service",
+      "image": "my-service:latest",
       "dockerLabels": {
-        "PROMETHEUS_EXPORTER_PORT": "5000"
+        "PROMETHEUS_EXPORTER_PORT": "9090",
+        "PROMETHEUS_EXPORTER_PATH": "/metrics",
+        "PROMETHEUS_EXPORTER_JOB_NAME": "my-service"
       }
     }
   ]
-  ...
 }
 ```
 
-That's it.  You should begin seeing the program scraping the
-AWS APIs and writing the discovery file (by default it does
-that every minute, and by default Prometheus will reload the
-file the minute it is written).  After reloading your Prometheus
-master configuration, this program will begin informing via
-the discovery file of new targets that Prometheus must scrape.
+## Command Line Flags
 
+Run `prometheus-ecs-discovery --help` for the full list. Key flags:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-config.cluster` | _(all clusters)_ | Name of a specific cluster to scrape. |
+| `-config.scrape-interval` | `1m` | Interval between AWS API scrapes. |
+| `-config.scrape-times` | `0` | Number of scrapes before exiting (`0` = infinite). |
+| `-config.write-to` | `ecs_file_sd.yml` | Base path for the output files. The region name is appended automatically. |
+| `-config.role-arn` | — | ARN of an IAM role to assume (supports cross-account access). |
+| `-config.dynamic-port-detection` | `false` | If enabled, only containers with `PROMETHEUS_DYNAMIC_EXPORT=1` are scraped, using the dynamically assigned host port. |
+| `-config.port-label` | `PROMETHEUS_EXPORTER_PORT` | Docker label name for the scrape port. |
+| `-config.path-label` | `PROMETHEUS_EXPORTER_PATH` | Docker label name for the scrape path. |
+| `-config.job-name-label` | `PROMETHEUS_EXPORTER_JOB_NAME` | Docker label name for the job name. |
+| `-config.server-name-label` | `PROMETHEUS_EXPORTER_SERVER_NAME` | Docker label name for the server name. |
+| `-config.filter-label` | — | Require this Docker label (and optionally a value) to scrape a container: `LABEL[=VALUE]`. |
+
+## IAM Permissions
+
+The AWS credentials used must have the following permissions:
+
+```
+ecs:ListClusters
+ecs:ListTasks
+ecs:DescribeTasks
+ecs:DescribeTaskDefinition
+ecs:DescribeClusters
+ecs:DescribeContainerInstances
+ec2:DescribeInstances
+```
+
+## Usage
+
+### 1. Build
+
+```bash
+go build -o prometheus-ecs-discovery .
+```
+
+### 2. Run
+
+```bash
+export AWS_REGIONS=us-east-1,eu-west-1
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+
+./prometheus-ecs-discovery \
+  -config.write-to /etc/prometheus/ecs_file_sd.yml \
+  -config.scrape-interval 1m
+```
+
+The program will write one file per region to the directory of `-config.write-to`:
+
+```
+/etc/prometheus/ecs_file_sd-us-east-1.yml
+/etc/prometheus/ecs_file_sd-eu-west-1.yml
+```
+
+### 3. Configure Prometheus
+
+```yaml
+scrape_configs:
+  - job_name: ecs
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/ecs_file_sd-*.yml
+        refresh_interval: 10m
+    metric_relabel_configs:
+      - regex: task_arn
+        action: labeldrop
+```

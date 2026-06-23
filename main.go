@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -373,9 +375,12 @@ func AddTaskDefinitionsOfTasks(svc *ecs.ECS, taskList []*AugmentedTask) ([]*Augm
 	}
 
 	for tn := range task2def {
-		m := string(append([]byte{}, tn...))
-		jobs <- &ecs.DescribeTaskDefinitionInput{TaskDefinition: &m}
-	}
+       taskDefArn := tn
+
+       jobs <- &ecs.DescribeTaskDefinitionInput{
+          TaskDefinition: &taskDefArn,
+       }
+    }
 	close(jobs)
 
 	var err error
@@ -657,67 +662,109 @@ func main() {
 		config.Credentials = stscreds.NewAssumeRoleProvider(stsSvc, *roleArn)
 	}
 
-	// Initialise AWS Service clients
-	svc := ecs.New(config)
-	svcec2 := ec2.New(config)
+	// Build list of regions to scrape.
+	// AWS_REGIONS (comma-separated) takes precedence; falls back to the
+	// region resolved by the SDK (AWS_REGION / config file / instance metadata).
+	var regions []string
+	if v := os.Getenv("AWS_REGIONS"); v != "" {
+		for _, r := range strings.Split(v, ",") {
+			r = strings.TrimSpace(r)
+			if r != "" {
+				regions = append(regions, r)
+			}
+		}
+	}
+	if len(regions) == 0 {
+		regions = []string{config.Region}
+	}
+	log.Printf("Scraping regions: %v", regions)
+
+	outDir := filepath.Dir(*outFile)
 
 	work := func() {
-		var clusters *ecs.ListClustersOutput
+		type result struct {
+			region string
+			infos  []*PrometheusTaskInfo
+		}
+		results := make(chan result, len(regions))
 
-		if *cluster != "" {
-			res, err := svc.DescribeClustersRequest(&ecs.DescribeClustersInput{
-				Clusters: []string{*cluster},
-			}).Send()
+		for _, region := range regions {
+			go func(region string) {
+				regionConfig := config
+				regionConfig.Region = region
+
+				svc := ecs.New(regionConfig)
+				svcec2 := ec2.New(regionConfig)
+
+				var clusters *ecs.ListClustersOutput
+
+				if *cluster != "" {
+					res, err := svc.DescribeClustersRequest(&ecs.DescribeClustersInput{
+						Clusters: []string{*cluster},
+					}).Send()
+					if err != nil {
+						logError(err)
+						results <- result{region: region}
+						return
+					}
+
+					if len(res.Clusters) == 0 {
+						log.Printf("Cluster %q not found in region %s, skipping", *cluster, region)
+						results <- result{region: region}
+						return
+					}
+
+					clusters = &ecs.ListClustersOutput{
+						ClusterArns: []string{*cluster},
+					}
+				} else {
+					c, err := GetClusters(svc)
+					if err != nil {
+						logError(err)
+						results <- result{region: region}
+						return
+					}
+					clusters = c
+				}
+
+				if len(clusters.ClusterArns) == 0 {
+					log.Printf("No clusters found in region %s, skipping", region)
+					results <- result{region: region}
+					return
+				}
+
+				tasks, err := GetAugmentedTasks(svc, svcec2, StringToStarString(clusters.ClusterArns))
+				if err != nil {
+					logError(err)
+					results <- result{region: region}
+					return
+				}
+
+				var infos []*PrometheusTaskInfo
+				for _, t := range tasks {
+					infos = append(infos, t.ExporterInformation()...)
+				}
+				results <- result{region: region, infos: infos}
+			}(region)
+		}
+
+		for range regions {
+			r := <-results
+			outPath := filepath.Join(outDir, fmt.Sprintf("ecs_file_sd-%s.yml", r.region))
+			m, err := yaml.Marshal(r.infos)
 			if err != nil {
 				logError(err)
-				return
+				continue
 			}
-
-			if len(res.Clusters) == 0 {
-				logError(fmt.Errorf(
-					"%s cluster not found",
-					ecs.ErrCodeClusterNotFoundException,
-				))
-				return
-			}
-
-			clusters = &ecs.ListClustersOutput{
-				ClusterArns: []string{*cluster},
-			}
-		} else {
-			c, err := GetClusters(svc)
-			if err != nil {
+			log.Printf("Writing %d discovered exporters to %s", len(r.infos), outPath)
+			if err := ioutil.WriteFile(outPath, m, 0644); err != nil {
 				logError(err)
-				return
 			}
-			clusters = c
-
-		}
-
-		tasks, err := GetAugmentedTasks(svc, svcec2, StringToStarString(clusters.ClusterArns))
-		if err != nil {
-			logError(err)
-			return
-		}
-		infos := []*PrometheusTaskInfo{}
-		for _, t := range tasks {
-			info := t.ExporterInformation()
-			infos = append(infos, info...)
-		}
-		m, err := yaml.Marshal(infos)
-		if err != nil {
-			logError(err)
-			return
-		}
-		log.Printf("Writing %d discovered exporters to %s", len(infos), *outFile)
-		err = ioutil.WriteFile(*outFile, m, 0644)
-		if err != nil {
-			logError(err)
-			return
 		}
 	}
 	s := time.NewTimer(1 * time.Millisecond)
 	t := time.NewTicker(*interval)
+	defer t.Stop()
 	n := *times
 	for {
 		select {
